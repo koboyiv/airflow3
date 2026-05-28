@@ -1,0 +1,217 @@
+version: "3.8"
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:3.2.1
+  environment: &airflow-common-env
+    _PIP_ADDITIONAL_REQUIREMENTS: "apache-airflow-providers-edge3==3.4.0 apache-airflow-providers-docker"
+    AIRFLOW__CORE__EXECUTOR: "CeleryExecutor,airflow.providers.edge3.executors.edge_executor.EdgeExecutor"
+    AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/0
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres/airflow
+    # class path ที่ถูกต้องใน Airflow 3.0.0 (ไม่ใช่ airflow.auth.managers.simple...)
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+    # ไม่ต้องตั้ง user/password ทุกคนเป็น Admin อัตโนมัติ — เหมาะสำหรับ POC
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+    AIRFLOW__CORE__FERNET_KEY: "46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfdstY="
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+
+    # Database
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+
+    # JWT secret ต้องเหมือนกันทุก container
+    # edge worker generate JWT ด้วย secret นี้, api-server validate ด้วย secret เดียวกัน
+    AIRFLOW__API_AUTH__JWT_SECRET: "poc-shared-jwt-secret-for-edge-worker-2025"
+
+    # Edge config — ต้องมี /edge_worker/v1/ เพราะ api_client ทำ urljoin(api_url, "worker/hostname")
+    AIRFLOW__EDGE__API_URL: "http://airflow-api-server:8080/edge_worker/v1/"
+    # Default คือ http://localhost:8080/execution/ — ต้องแก้ให้ชี้ไปที่ api-server container
+    # ถ้าไม่ตั้งค่านี้ task subprocess ใน edge worker จะ connect localhost แล้วได้ "Connection refused"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-api-server:8080/execution/"
+
+    AIRFLOW__WEBSERVER__SECRET_KEY: "a_very_secret_key_for_poc_only"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "True"
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+
+    # Moved to [dag_processor] section in Airflow 3
+    AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "30"
+
+    # Edge worker settings
+    AIRFLOW__EDGE__WORKER_CONCURRENCY: "4"
+    AIRFLOW__EDGE__HEARTBEAT_INTERVAL: "10"
+    AIRFLOW__EDGE__WORKER_TIMEOUT: "60"
+
+  volumes:
+    - ./dags:/opt/airflow/dags
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  # ─── PostgreSQL ──────────────────────────────────────────────
+  postgres:
+    image: postgres:15
+    container_name: airflow-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - airflow-net
+
+  # ─── Redis (Celery Broker) ────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: airflow-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - airflow-net
+
+  # ─── Airflow Init ─────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+    restart: "no"
+    networks:
+      - airflow-net
+
+  # ─── Airflow API Server ───────────────────────────────────────
+  # ใน Airflow 3 api-server ทำหน้าที่ทั้ง Web UI และ REST API รวมถึง /edge_worker/v1/ endpoints
+  airflow-api-server:
+    <<: *airflow-common
+    container_name: airflow-api-server
+    command: api-server
+    ports:
+      - "8080:8080"
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__EDGE__API_ENABLED: "True"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow-net
+
+  # ─── Airflow Scheduler ────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "airflow", "jobs", "check", "--job-type", "SchedulerJob", "--hostname", "$${HOSTNAME}"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      # EdgeExecutor ต้องการ api-server เพื่อ route tasks ไปยัง edge workers
+      airflow-api-server:
+        condition: service_healthy
+    networks:
+      - airflow-net
+
+  # ─── Dag Processor ───────────────────────────────────────────
+  # Airflow 3 แยก DAG parsing ออกมาเป็น service ต่างหาก
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: airflow-dag-processor
+    command: dag-processor
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - airflow-net
+
+  # ─── Celery Worker ────────────────────────────────────────────
+  airflow-celery-worker:
+    <<: *airflow-common
+    container_name: airflow-celery-worker
+    command: celery worker
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" || celery --app airflow.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}"'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-api-server:
+        condition: service_healthy
+    networks:
+      - airflow-net
+
+  # ─── Edge Worker 1 ────────────────────────────────────────────
+  airflow-edge-worker-1:
+    <<: *airflow-common
+    container_name: airflow-edge-worker-1
+    command: ["edge", "worker", "--edge-hostname", "edge-node-1", "--queues", "cpcrt-onprem"]
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-api-server:
+        condition: service_healthy
+    restart: always
+    networks:
+      - airflow-net
+
+
+  # ─── Flower (Celery Monitor) ──────────────────────────────────
+  airflow-flower:
+    <<: *airflow-common
+    container_name: airflow-flower
+    command: celery flower
+    ports:
+      - "5555:5555"
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-celery-worker:
+        condition: service_healthy
+    networks:
+      - airflow-net
+
+volumes:
+  postgres-db-volume:
+
+networks:
+  airflow-net:
+    driver: bridge
